@@ -1,0 +1,5 @@
+{
+  "name": "AI Address Formatter",
+  "description": "An AI-powered tool that takes poorly structured address data, cleanses it, and formats it into a structured format suitable for postal services using the Gemini API.",
+  "requestFramePermissions": []
+}
