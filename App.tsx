@@ -1,6 +1,7 @@
 import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import { formatAddress, autoCleanseAddress } from './services/geminiService';
-import type { FormattedAddress } from './types';
+import { findUkAddressSuggestions } from './services/osPlacesService';
+import type { FormattedAddress, AddressSuggestion } from './types';
 
 // --- ICONS ---
 
@@ -61,6 +62,19 @@ const WarningIcon = ({ className = "h-5 w-5" }: { className?: string }) => (
     </svg>
 );
 
+const TrashIcon = ({ className = "h-4 w-4" }: { className?: string }) => (
+    <svg xmlns="http://www.w3.org/2000/svg" className={className} viewBox="0 0 20 20" fill="currentColor">
+        <path fillRule="evenodd" d="M8.75 1A2.75 2.75 0 006 3.75v.443c-.795.077-1.58.22-2.365.468a.75.75 0 10.23 1.482l.149-.022.841 10.518A2.75 2.75 0 007.596 19h4.807a2.75 2.75 0 002.742-2.53l.841-10.52.149.023a.75.75 0 00.23-1.482A41.03 41.03 0 0014 4.193V3.75A2.75 2.75 0 0011.25 1h-2.5zM10 4c.84 0 1.673.025 2.5.075V3.75c0-.69-.56-1.25-1.25-1.25h-2.5c-.69 0-1.25.56-1.25 1.25v.325C8.327 4.025 9.16 4 10 4zM8.58 7.72a.75.75 0 00-1.5.06l.3 7.5a.75.75 0 101.5-.06l-.3-7.5zm4.34.06a.75.75 0 10-1.5-.06l-.3 7.5a.75.75 0 101.5.06l.3-7.5z" clipRule="evenodd" />
+    </svg>
+);
+
+const VerifiedIcon = ({ className = 'h-5 w-5' }: { className?: string }) => (
+    <svg xmlns="http://www.w3.org/2000/svg" className={className} viewBox="0 0 20 20" fill="currentColor">
+      <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
+    </svg>
+);
+
+
 // --- TYPE DEFINITIONS ---
 
 type ProcessStatus = 'success' | 'error' | 'pending' | 'success-with-warnings' | 'cleansed';
@@ -71,9 +85,75 @@ interface ProcessedRow {
     status: ProcessStatus;
     error?: string;
     warnings?: string[];
+    isUkVerified?: boolean;
 }
 
+interface Preset {
+  name: string;
+  columns: string[];
+  createdAt: string;
+}
+
+
 // --- HELPER FUNCTIONS ---
+
+const levenshteinDistance = (s1: string, s2: string): number => {
+  s1 = s1.toLowerCase();
+  s2 = s2.toLowerCase();
+  
+  const m = s1.length;
+  const n = s2.length;
+  const dp = Array(m + 1).fill(null).map(() => Array(n + 1).fill(0));
+
+  for (let i = 0; i <= m; i++) {
+    dp[i][0] = i;
+  }
+  for (let j = 0; j <= n; j++) {
+    dp[0][j] = j;
+  }
+
+  for (let j = 1; j <= n; j++) {
+    for (let i = 1; i <= m; i++) {
+      const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(
+        dp[i - 1][j] + 1,      // deletion
+        dp[i][j - 1] + 1,      // insertion
+        dp[i - 1][j - 1] + cost // substitution
+      );
+    }
+  }
+  return dp[m][n];
+};
+
+const findBestHeaderMatch = (presetColumn: string, csvHeaders: string[], threshold = 0.7): string | null => {
+    let bestMatch: string | null = null;
+    let highestSimilarity = -1;
+
+    for (const header of csvHeaders) {
+        const distance = levenshteinDistance(presetColumn, header);
+        const maxLength = Math.max(presetColumn.length, header.length);
+        if (maxLength === 0) { // both are empty strings
+             if (distance === 0 && 1 > highestSimilarity) {
+                highestSimilarity = 1;
+                bestMatch = header;
+             }
+             continue;
+        }
+        
+        const similarity = (maxLength - distance) / maxLength;
+
+        if (similarity > highestSimilarity) {
+            highestSimilarity = similarity;
+            bestMatch = header;
+        }
+    }
+
+    if (highestSimilarity >= threshold) {
+        return bestMatch;
+    }
+
+    return null;
+};
 
 const parseCsv = (text: string, headerRowIndex: number): { headers: string[], data: Record<string, string>[] } => {
     const lines = text.trim().split(/\r\n|\n/);
@@ -81,6 +161,7 @@ const parseCsv = (text: string, headerRowIndex: number): { headers: string[], da
 
     const headers = lines[headerRowIndex].split(',').map(h => h.trim().replace(/^"|"$/g, ''));
     const data = lines.slice(headerRowIndex + 1).map(line => {
+        // Simple split by comma might fail with quoted commas. This is a basic implementation.
         const values = line.split(',');
         return headers.reduce((obj, header, index) => {
             obj[header] = (values[index]?.trim() || '').replace(/^"|"$/g, '');
@@ -98,7 +179,7 @@ const generateCsvForDownload = (processedData: ProcessedRow[]): string => {
     const newHeaders = [
         ...originalHeaders,
         'formattedStreetAddress1', 'formattedStreetAddress2', 'formattedCity',
-        'formattedStateOrProvince', 'formattedPostalCode', 'formattedCountry', 'processingStatus', 'processingError', 'processingWarnings'
+        'formattedStateOrProvince', 'formattedPostalCode', 'formattedCountry', 'processingStatus', 'isUkVerified', 'processingError', 'processingWarnings'
     ];
 
     const headerRow = newHeaders.map(h => `"${h}"`).join(',');
@@ -113,6 +194,7 @@ const generateCsvForDownload = (processedData: ProcessedRow[]): string => {
             `"${row.formatted?.postalCode || ''}"`,
             `"${row.formatted?.country || ''}"`,
             `"${row.status}"`,
+            `"${row.isUkVerified ? 'Yes' : 'No'}"`,
             `"${(row.error || '').replace(/"/g, '""')}"`,
             `"${(row.warnings?.join('; ') || '').replace(/"/g, '""')}"`
         ];
@@ -122,51 +204,85 @@ const generateCsvForDownload = (processedData: ProcessedRow[]): string => {
     return [headerRow, ...dataRows].join('\n');
 };
 
+const postalCodePatterns: { [country: string]: RegExp } = {
+    'United States': /^\d{5}(-\d{4})?$/,
+    'United Kingdom': /^[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2}$/i,
+    'Canada': /^[A-Z]\d[A-Z] ?\d[A-Z]\d$/i,
+};
+
 const validateAddress = (address: FormattedAddress): string[] => {
     const warnings: string[] = [];
-    if (!/\d/.test(address.streetAddress1)) {
+    if (!/\d/.test(address.streetAddress1) && !address.streetAddress1.toLowerCase().includes('po box')) {
         warnings.push("Street number may be missing.");
     }
-    if (!address.postalCode || !/^[a-zA-Z0-9\s-]{3,}/.test(address.postalCode)) {
-        warnings.push("Postal code appears invalid or is missing.");
+
+    // Enhanced Postal Code Validation
+    if (!address.postalCode) {
+        warnings.push("Postal code is missing.");
+    } else {
+        const country = address.country || '';
+        // Find a matching country key from our patterns (case-insensitive search)
+        const countryKey = Object.keys(postalCodePatterns).find(key => 
+            country.toLowerCase().includes(key.toLowerCase())
+        );
+        
+        if (countryKey && postalCodePatterns[countryKey]) {
+            if (!postalCodePatterns[countryKey].test(address.postalCode)) {
+                warnings.push(`Postal code "${address.postalCode}" does not match the expected format for ${countryKey}.`);
+            }
+        } else {
+            // Fallback for other countries
+            if (!/^[a-zA-Z0-9\s-]{3,}/.test(address.postalCode)) {
+                warnings.push("Postal code appears invalid.");
+            }
+        }
     }
+
     if (!address.city) warnings.push("City is missing.");
-    if (!address.stateOrProvince) warnings.push("State/Province is missing.");
+    // UK addresses often don't have a state/province, so we skip this check for them.
+    if (!address.stateOrProvince && address.country.toLowerCase() !== 'united kingdom') {
+         warnings.push("State/Province is missing.");
+    }
     if (!address.country) warnings.push("Country is missing.");
 
-    const values = [address.city, address.stateOrProvince, address.country, address.postalCode].filter(Boolean);
-    const uniqueValues = new Set(values);
-    if (values.length > uniqueValues.size) {
-        warnings.push("Potential duplicate data in address fields.");
-    }
+    // Enhanced duplicate check
+    const valueMap: { [key: string]: string[] } = {};
+    Object.entries(address).forEach(([key, value]) => {
+        if (value && typeof value === 'string' && value.trim() !== '') {
+            const lcValue = value.trim().toLowerCase();
+            if (!valueMap[lcValue]) {
+                valueMap[lcValue] = [];
+            }
+            valueMap[lcValue].push(key);
+        }
+    });
+
+    Object.entries(valueMap).forEach(([value, keys]) => {
+        if (keys.length > 1) {
+            // Ignore cases like City: Singapore, Country: Singapore, which are valid.
+            const isCityCountryDup = keys.includes('city') && keys.includes('country') && keys.length === 2;
+            if (!isCityCountryDup) {
+                warnings.push(`Duplicate value "${value}" found in fields: ${keys.join(', ')}.`);
+            }
+        }
+    });
+
     return warnings;
-};
-
-
-// --- CONFIG STORAGE HELPERS ---
-
-const generateConfigKey = (headers: string[]): string => {
-    return 'csvConfig_' + headers.slice().sort().join('|');
-};
-
-const saveCsvConfig = (headers: string[], selectedColumns: string[]): void => {
-    if (headers.length === 0 || selectedColumns.length === 0) return;
-    const key = generateConfigKey(headers);
-    localStorage.setItem(key, JSON.stringify(selectedColumns));
-};
-
-const loadCsvConfig = (headers: string[]): string[] | null => {
-    if (headers.length === 0) return null;
-    const key = generateConfigKey(headers);
-    const saved = localStorage.getItem(key);
-    return saved ? JSON.parse(saved) : null;
 };
 
 // --- UI COMPONENTS ---
 
-const AddressOutputCard: React.FC<{ address: FormattedAddress }> = ({ address }) => (
+const AddressOutputCard: React.FC<{ address: FormattedAddress; isUkVerified: boolean }> = ({ address, isUkVerified }) => (
     <div className="bg-slate-700/50 p-6 rounded-lg border border-slate-600 space-y-4">
-        <h3 className="text-lg font-semibold text-slate-100">Formatted Address</h3>
+        <div className="flex justify-between items-center">
+            <h3 className="text-lg font-semibold text-slate-100">Formatted Address</h3>
+            {isUkVerified && (
+                <div className="flex items-center text-xs bg-sky-800 text-sky-200 px-2 py-1 rounded-full" title="Address verified for accuracy by Ordnance Survey">
+                    <VerifiedIcon className="h-4 w-4" />
+                    <span className="ml-1.5 font-semibold">UK Verified</span>
+                </div>
+            )}
+        </div>
         <div>
             <p className="text-sm text-slate-400">Street Address</p>
             <p className="text-lg text-white">{address.streetAddress1}</p>
@@ -179,7 +295,7 @@ const AddressOutputCard: React.FC<{ address: FormattedAddress }> = ({ address })
             </div>
             <div>
                 <p className="text-sm text-slate-400">State / Province</p>
-                <p className="text-lg text-white">{address.stateOrProvince}</p>
+                <p className="text-lg text-white">{address.stateOrProvince || 'N/A'}</p>
             </div>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -269,23 +385,79 @@ const MultiSelectDropdown: React.FC<{
 // --- APP MODES ---
 
 const SingleAddressMode: React.FC = () => {
-    const [unformattedAddress, setUnformattedAddress] = useState<string>("123 main st, anytown, 90210 usa apt 4b");
+    const [unformattedAddress, setUnformattedAddress] = useState<string>("85 King William St, London");
     const [formattedAddress, setFormattedAddress] = useState<FormattedAddress | null>(null);
+    const [isUkVerified, setIsUkVerified] = useState<boolean>(false);
     const [validationWarnings, setValidationWarnings] = useState<string[]>([]);
     const [rawJson, setRawJson] = useState<string>('');
     const [isLoading, setIsLoading] = useState<boolean>(false);
     const [isCleansing, setIsCleansing] = useState<boolean>(false);
     const [error, setError] = useState<string | null>(null);
 
+    const [suggestions, setSuggestions] = useState<AddressSuggestion[]>([]);
+    const [isFetchingSuggestions, setIsFetchingSuggestions] = useState<boolean>(false);
+    const [showSuggestions, setShowSuggestions] = useState<boolean>(false);
+    const suggestionContainerRef = useRef<HTMLDivElement>(null);
+    const debounceTimeoutRef = useRef<number | null>(null);
+
+    useEffect(() => {
+        if (debounceTimeoutRef.current) {
+            clearTimeout(debounceTimeoutRef.current);
+        }
+
+        if (unformattedAddress.trim().length < 3) {
+            setShowSuggestions(false);
+            setSuggestions([]);
+            return;
+        }
+
+        debounceTimeoutRef.current = window.setTimeout(async () => {
+            setIsFetchingSuggestions(true);
+            const results = await findUkAddressSuggestions(unformattedAddress);
+            setSuggestions(results);
+            setShowSuggestions(true);
+            setIsFetchingSuggestions(false);
+        }, 300); // 300ms debounce delay
+
+        return () => {
+            if (debounceTimeoutRef.current) {
+                clearTimeout(debounceTimeoutRef.current);
+            }
+        };
+    }, [unformattedAddress]);
+    
+    useEffect(() => {
+        const handleClickOutside = (event: MouseEvent) => {
+            if (suggestionContainerRef.current && !suggestionContainerRef.current.contains(event.target as Node)) {
+                setShowSuggestions(false);
+            }
+        };
+        document.addEventListener('mousedown', handleClickOutside);
+        return () => {
+            document.removeEventListener('mousedown', handleClickOutside);
+        };
+    }, []);
+
+    const handleSuggestionClick = (suggestion: AddressSuggestion) => {
+        setUnformattedAddress(suggestion.displayAddress);
+        setFormattedAddress(suggestion.formattedAddress);
+        setIsUkVerified(true);
+        setValidationWarnings([]);
+        setError(null);
+        setRawJson('');
+        setShowSuggestions(false);
+    };
+
     const handleFormatAddress = useCallback(async () => {
         if (!unformattedAddress.trim()) {
             setError("Please enter an address to format.");
             return;
         }
-
+        setShowSuggestions(false);
         setIsLoading(true);
         setError(null);
         setFormattedAddress(null);
+        setIsUkVerified(false);
         setValidationWarnings([]);
         setRawJson('');
 
@@ -293,6 +465,7 @@ const SingleAddressMode: React.FC = () => {
             const result = await formatAddress(unformattedAddress);
             setFormattedAddress(result.formattedAddress);
             setRawJson(result.rawJson);
+            setIsUkVerified(result.isUkVerified);
 
             const warnings = validateAddress(result.formattedAddress);
             setValidationWarnings(warnings);
@@ -314,6 +487,7 @@ const SingleAddressMode: React.FC = () => {
             const result = await autoCleanseAddress(formattedAddress, validationWarnings);
             setFormattedAddress(result.formattedAddress);
             setRawJson(result.rawJson);
+            setIsUkVerified(false); // Cleansing reverts to non-verified status
             setValidationWarnings([]); // Clear warnings after cleansing attempt
         } catch (err) {
             setError(err instanceof Error ? err.message : "An unexpected error occurred during cleansing.");
@@ -328,15 +502,55 @@ const SingleAddressMode: React.FC = () => {
                 <label htmlFor="address-input" className="text-lg font-semibold mb-3 text-slate-100">
                     Unstructured Address
                 </label>
-                <textarea
-                    id="address-input"
-                    value={unformattedAddress}
-                    onChange={(e) => setUnformattedAddress(e.target.value)}
-                    placeholder="e.g., 456 oak avenue, suite 200, springfield, il, united states 62704"
-                    className="flex-grow w-full bg-slate-900 border border-slate-600 rounded-md p-4 focus:ring-2 focus:ring-blue-500 focus:outline-none transition text-slate-200 min-h-[200px]"
-                    rows={8}
-                    aria-label="Unstructured Address Input"
-                />
+                <div className="relative flex-grow">
+                    <textarea
+                        id="address-input"
+                        value={unformattedAddress}
+                        onChange={(e) => {
+                            setUnformattedAddress(e.target.value);
+                            setFormattedAddress(null);
+                            setIsUkVerified(false);
+                        }}
+                        onFocus={() => {
+                            if (suggestions.length > 0) {
+                                setShowSuggestions(true);
+                            }
+                        }}
+                        placeholder="e.g., 456 oak avenue, suite 200, springfield, il, united states 62704"
+                        className="w-full bg-slate-900 border border-slate-600 rounded-md p-4 focus:ring-2 focus:ring-blue-500 focus:outline-none transition text-slate-200 min-h-[200px]"
+                        rows={8}
+                        aria-label="Unstructured Address Input"
+                    />
+                     {showSuggestions && (
+                        <div
+                            ref={suggestionContainerRef}
+                            className="absolute z-20 w-full mt-1 bg-slate-800 border border-slate-600 rounded-md shadow-lg max-h-60 overflow-y-auto"
+                        >
+                            {isFetchingSuggestions ? (
+                                <div className="p-4 text-center text-slate-400">
+                                    <LoadingSpinner className="h-5 w-5 mx-auto" />
+                                </div>
+                            ) : suggestions.length > 0 ? (
+                                <ul>
+                                    {suggestions.map((suggestion, index) => (
+                                        <li key={index}>
+                                            <button
+                                                onClick={() => handleSuggestionClick(suggestion)}
+                                                className="w-full text-left px-4 py-3 text-sm text-slate-200 hover:bg-slate-700 transition"
+                                            >
+                                                {suggestion.displayAddress}
+                                            </button>
+                                        </li>
+                                    ))}
+                                </ul>
+                            ) : (
+                                <div className="p-4 text-center text-slate-500 text-sm">
+                                    No UK address suggestions found.
+                                </div>
+                            )}
+                        </div>
+                    )}
+                </div>
                 <button
                     onClick={handleFormatAddress}
                     disabled={isLoading || isCleansing}
@@ -351,13 +565,13 @@ const SingleAddressMode: React.FC = () => {
                     </div>
                 )}
             </div>
-            <div className="bg-slate-800/50 p-6 rounded-xl shadow-2xl border border-slate-700">
+            <div className="bg-slate-800/50 p-6 rounded-xl shadow-2xl border border-slate-700 flex flex-col">
                 <h2 className="text-lg font-semibold mb-3 text-slate-100">
                     Formatted Output
                 </h2>
-                <div className="min-h-[320px]">
+                <div className="min-h-[320px] flex-grow flex">
                     {isLoading && (
-                        <div className="flex items-center justify-center h-full">
+                        <div className="w-full flex items-center justify-center h-full">
                             <div className="text-center">
                                 <LoadingSpinner className="h-8 w-8 mx-auto" />
                                 <p className="mt-2 text-slate-400">AI is working its magic...</p>
@@ -365,13 +579,13 @@ const SingleAddressMode: React.FC = () => {
                         </div>
                     )}
                     {error && (
-                        <div className="bg-red-900/50 border border-red-700 text-red-300 p-4 rounded-lg h-full flex items-center justify-center">
+                        <div className="w-full bg-red-900/50 border border-red-700 text-red-300 p-4 rounded-lg h-full flex items-center justify-center">
                             <p>{error}</p>
                         </div>
                     )}
                     {!isLoading && !error && formattedAddress && (
-                        <div>
-                            <AddressOutputCard address={formattedAddress} />
+                        <div className="w-full">
+                            <AddressOutputCard address={formattedAddress} isUkVerified={isUkVerified} />
                              {validationWarnings.length > 0 && (
                                 <div className="mt-4 bg-yellow-900/30 border border-yellow-700 text-yellow-300 p-4 rounded-lg">
                                     <div className="flex items-start">
@@ -393,11 +607,11 @@ const SingleAddressMode: React.FC = () => {
                                     </div>
                                 </div>
                             )}
-                            {rawJson && <JsonDisplay json={rawJson} />}
+                            {rawJson && !isUkVerified && <JsonDisplay json={rawJson} />}
                         </div>
                     )}
                     {!isLoading && !error && !formattedAddress && (
-                        <div className="flex items-center justify-center h-full text-center text-slate-500 border-2 border-dashed border-slate-700 rounded-lg p-8">
+                        <div className="w-full flex items-center justify-center h-full text-center text-slate-500 border-2 border-dashed border-slate-700 rounded-lg p-8">
                             <p>Your formatted address will appear here.</p>
                         </div>
                     )}
@@ -414,14 +628,101 @@ const CsvBatchMode: React.FC = () => {
     const [selectedHeaderIndex, setSelectedHeaderIndex] = useState<number | null>(null);
     const [csvHeaders, setCsvHeaders] = useState<string[]>([]);
     const [selectedColumns, setSelectedColumns] = useState<string[]>([]);
-    const [foundSavedConfig, setFoundSavedConfig] = useState(false);
-    const [configSaveStatus, setConfigSaveStatus] = useState<'idle' | 'saved'>('idle');
     const [isProcessing, setIsProcessing] = useState<boolean>(false);
     const [isCleansing, setIsCleansing] = useState<boolean>(false);
     const [retryingIndex, setRetryingIndex] = useState<number | null>(null);
     const [progress, setProgress] = useState({ current: 0, total: 0 });
     const [processedData, setProcessedData] = useState<ProcessedRow[]>([]);
     const [error, setError] = useState<string | null>(null);
+
+    // Preset management state
+    const [presets, setPresets] = useState<Preset[]>([]);
+    const [showSavePresetModal, setShowSavePresetModal] = useState(false);
+    const [showManagePresetsModal, setShowManagePresetsModal] = useState(false);
+    const [presetToDelete, setPresetToDelete] = useState<Preset | null>(null);
+    const [newPresetName, setNewPresetName] = useState('');
+    const [presetError, setPresetError] = useState('');
+
+    const PRESET_STORAGE_KEY = 'csvAddressPresets';
+
+    const isProcessingComplete = useMemo(() => 
+        !isProcessing && progress.total > 0 && progress.current === progress.total, 
+        [isProcessing, progress]
+    );
+
+    const summaryStats = useMemo(() => {
+        if (!isProcessingComplete) return null;
+        return {
+            success: processedData.filter(r => r.status === 'success' || r.status === 'cleansed').length,
+            warnings: processedData.filter(r => r.status === 'success-with-warnings').length,
+            errors: processedData.filter(r => r.status === 'error').length,
+            total: processedData.length
+        };
+    }, [processedData, isProcessingComplete]);
+
+
+    useEffect(() => {
+        try {
+            const savedPresets = localStorage.getItem(PRESET_STORAGE_KEY);
+            if (savedPresets) {
+                 const parsedPresets: Preset[] = JSON.parse(savedPresets).map((p: any) => ({
+                    ...p,
+                    createdAt: p.createdAt || new Date(0).toISOString() // Backfill for old presets
+                }));
+                setPresets(parsedPresets);
+            }
+        } catch (e) {
+            console.error("Failed to load presets from localStorage", e);
+        }
+    }, []);
+
+    const updateAndSavePresets = (newPresets: Preset[]) => {
+        setPresets(newPresets);
+        localStorage.setItem(PRESET_STORAGE_KEY, JSON.stringify(newPresets));
+    };
+
+    const handleSavePreset = () => {
+        if (!newPresetName.trim()) {
+            setPresetError("Preset name cannot be empty.");
+            return;
+        }
+        if (presets.some(p => p.name.toLowerCase() === newPresetName.trim().toLowerCase())) {
+            setPresetError("A preset with this name already exists.");
+            return;
+        }
+        
+        const newPreset: Preset = { name: newPresetName.trim(), columns: selectedColumns, createdAt: new Date().toISOString() };
+        updateAndSavePresets([...presets, newPreset].sort((a, b) => a.name.localeCompare(b.name)));
+        
+        setShowSavePresetModal(false);
+        setNewPresetName('');
+        setPresetError('');
+    };
+    
+    const handleDeletePreset = (presetNameToDelete: string) => {
+        const newPresets = presets.filter(p => p.name !== presetNameToDelete);
+        updateAndSavePresets(newPresets);
+    };
+
+    const handleApplyPreset = (presetName: string) => {
+        if (!presetName) {
+            setSelectedColumns([]);
+            return;
+        }
+        const preset = presets.find(p => p.name === presetName);
+        if (preset) {
+            const matchedColumns = new Set<string>();
+            for (const presetColumn of preset.columns) {
+                // Find the best fuzzy match for the preset column in the current CSV headers
+                const bestMatch = findBestHeaderMatch(presetColumn, csvHeaders);
+                if (bestMatch) {
+                    matchedColumns.add(bestMatch);
+                }
+            }
+            setSelectedColumns(Array.from(matchedColumns));
+        }
+    };
+
 
     const rowsWithWarnings = useMemo(() => processedData.filter(row => row.status === 'success-with-warnings'), [processedData]);
 
@@ -434,8 +735,6 @@ const CsvBatchMode: React.FC = () => {
         setSelectedColumns([]);
         setProcessedData([]);
         setError(null);
-        setFoundSavedConfig(false);
-        setConfigSaveStatus('idle');
     }, []);
 
     const handleFileChange = useCallback((file: File | null) => {
@@ -463,31 +762,8 @@ const CsvBatchMode: React.FC = () => {
         if (fileContent !== null && selectedHeaderIndex !== null) {
             const { headers } = parseCsv(fileContent, selectedHeaderIndex);
             setCsvHeaders(headers);
-
-            const savedColumns = loadCsvConfig(headers);
-            if (savedColumns) {
-                setFoundSavedConfig(true);
-            } else {
-                setFoundSavedConfig(false);
-            }
         }
     }, [fileContent, selectedHeaderIndex]);
-
-    const handleLoadConfig = useCallback(() => {
-        const savedColumns = loadCsvConfig(csvHeaders);
-        if (savedColumns) {
-            setSelectedColumns(savedColumns);
-            setFoundSavedConfig(false); // Hide button after use
-        }
-    }, [csvHeaders]);
-
-    const handleSaveConfig = useCallback(() => {
-        if (csvHeaders.length > 0 && selectedColumns.length > 0) {
-            saveCsvConfig(csvHeaders, selectedColumns);
-            setConfigSaveStatus('saved');
-            setTimeout(() => setConfigSaveStatus('idle'), 2500);
-        }
-    }, [csvHeaders, selectedColumns]);
 
     const handleProcessCsv = useCallback(async () => {
         if (!csvFile || selectedColumns.length === 0 || fileContent === null || selectedHeaderIndex === null) return;
@@ -511,7 +787,7 @@ const CsvBatchMode: React.FC = () => {
                 const result = await formatAddress(addressToFormat);
                 const warnings = validateAddress(result.formattedAddress);
                 const status: ProcessStatus = warnings.length > 0 ? 'success-with-warnings' : 'success';
-                setProcessedData(prev => prev.map((item, index) => index === i ? { ...item, formatted: result.formattedAddress, status, warnings: warnings.length > 0 ? warnings : undefined } : item));
+                setProcessedData(prev => prev.map((item, index) => index === i ? { ...item, formatted: result.formattedAddress, status, warnings: warnings.length > 0 ? warnings : undefined, isUkVerified: result.isUkVerified } : item));
             } catch (err) {
                 const errorMessage = err instanceof Error ? err.message : "An unknown error occurred.";
                 setProcessedData(prev => prev.map((item, index) => index === i ? { ...item, status: 'error', error: errorMessage } : item));
@@ -538,7 +814,7 @@ const CsvBatchMode: React.FC = () => {
             const status: ProcessStatus = warnings.length > 0 ? 'success-with-warnings' : 'success';
             setProcessedData(prev => prev.map((item, index) => 
                 index === rowIndex 
-                ? { ...item, formatted: result.formattedAddress, status, warnings: warnings.length > 0 ? warnings : undefined, error: undefined } 
+                ? { ...item, formatted: result.formattedAddress, status, warnings: warnings.length > 0 ? warnings : undefined, error: undefined, isUkVerified: result.isUkVerified } 
                 : item
             ));
         } catch (err) {
@@ -572,7 +848,7 @@ const CsvBatchMode: React.FC = () => {
                 const status: ProcessStatus = newWarnings.length > 0 ? 'success-with-warnings' : 'cleansed';
                 setProcessedData(prev => prev.map((item, index) =>
                     index === row.originalIndex
-                    ? { ...item, formatted: result.formattedAddress, status, warnings: newWarnings.length > 0 ? newWarnings : undefined, error: undefined }
+                    ? { ...item, formatted: result.formattedAddress, status, warnings: newWarnings.length > 0 ? newWarnings : undefined, error: undefined, isUkVerified: false }
                     : item
                 ));
             } catch (err) {
@@ -604,6 +880,13 @@ const CsvBatchMode: React.FC = () => {
         link.click();
         document.body.removeChild(link);
     }, [processedData, csvFile]);
+    
+    const VerifiedBadge = () => (
+        <div className="flex items-center text-xs bg-sky-800 text-sky-200 px-1.5 py-0.5 rounded-full" title="Address verified for accuracy by Ordnance Survey">
+            <VerifiedIcon className="h-3 w-3" />
+            <span className="ml-1 font-semibold">UK Verified</span>
+        </div>
+    );
 
     const getStatusComponent = (row: ProcessedRow, index: number) => {
         if (retryingIndex === index) {
@@ -617,14 +900,17 @@ const CsvBatchMode: React.FC = () => {
 
         switch (row.status) {
             case 'success':
-                return <span className="font-semibold text-green-400">Success</span>;
+                return <div className="flex items-center gap-2"><span className="font-semibold text-green-400">Success</span> {row.isUkVerified && <VerifiedBadge />}</div>;
             case 'cleansed':
-                return <span className="font-semibold text-teal-400">Cleansed</span>;
+                return <div className="flex items-center gap-2"><span className="font-semibold text-teal-400">Cleansed</span></div>;
             case 'success-with-warnings':
                 return (
-                    <div className="flex items-center font-semibold text-yellow-400" title={row.warnings?.join('\n')}>
-                        <WarningIcon className="h-4 w-4 mr-1"/>
-                        Warnings
+                    <div className="flex items-center gap-2">
+                        <div className="flex items-center font-semibold text-yellow-400" title={row.warnings?.join('\n')}>
+                            <WarningIcon className="h-4 w-4 mr-1"/>
+                            Warnings
+                        </div>
+                        {row.isUkVerified && <VerifiedBadge />}
                     </div>
                 );
             case 'pending':
@@ -658,6 +944,84 @@ const CsvBatchMode: React.FC = () => {
 
     return (
         <div className="w-full space-y-8">
+            {showSavePresetModal && (
+                <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
+                    <div className="bg-slate-800 p-6 rounded-lg shadow-xl border border-slate-700 w-full max-w-sm">
+                        <h3 className="text-lg font-bold mb-4 text-slate-100">Save Column Preset</h3>
+                        <p className="text-sm text-slate-400 mb-3">Save the current selection ({selectedColumns.length} columns) as a reusable preset.</p>
+                        <input
+                            type="text"
+                            value={newPresetName}
+                            onChange={(e) => { setNewPresetName(e.target.value); setPresetError(''); }}
+                            placeholder="e.g., USPS Standard"
+                            className="w-full bg-slate-900 border border-slate-600 rounded-md p-2 focus:ring-2 focus:ring-blue-500 focus:outline-none transition text-slate-200"
+                        />
+                         {presetError && <p className="text-red-400 text-xs mt-1">{presetError}</p>}
+                        <div className="flex justify-end gap-2 mt-4">
+                            <button onClick={() => { setShowSavePresetModal(false); setNewPresetName(''); setPresetError(''); }} className="px-4 py-2 bg-slate-600 hover:bg-slate-500 text-white font-semibold rounded-lg text-sm transition">Cancel</button>
+                            <button onClick={handleSavePreset} className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg text-sm transition">Save</button>
+                        </div>
+                    </div>
+                </div>
+            )}
+            {showManagePresetsModal && (
+                 <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
+                    <div className="bg-slate-800 p-6 rounded-lg shadow-xl border border-slate-700 w-full max-w-lg">
+                        <h3 className="text-lg font-bold mb-4 text-slate-100">Manage Presets</h3>
+                        <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-2">
+                            {presets.length > 0 ? presets.map(p => (
+                                <div key={p.name} className="bg-slate-700/50 p-4 rounded-lg flex justify-between items-start">
+                                    <div className="flex-1 overflow-hidden">
+                                        <p className="font-semibold text-slate-200">{p.name}</p>
+                                        <p className="text-xs text-slate-400 mt-1">
+                                            Created: {new Date(p.createdAt).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })}
+                                        </p>
+                                        <div className="mt-2 text-xs text-slate-300 bg-slate-900/50 p-2 rounded-md border border-slate-600">
+                                            <p className="font-bold uppercase tracking-wider text-slate-400">Columns:</p>
+                                            <p className="mt-1 break-words leading-relaxed font-mono">
+                                                {p.columns.join(', ')}
+                                            </p>
+                                        </div>
+                                    </div>
+                                    <button onClick={() => setPresetToDelete(p)} className="ml-4 p-2 text-slate-400 hover:text-red-400 hover:bg-red-900/50 rounded-full transition flex-shrink-0">
+                                        <TrashIcon />
+                                    </button>
+                                </div>
+                            )) : <p className="text-slate-500 text-center py-8">No presets saved yet.</p>}
+                        </div>
+                        <div className="flex justify-end mt-6">
+                            <button onClick={() => setShowManagePresetsModal(false)} className="px-4 py-2 bg-slate-600 hover:bg-slate-500 text-white font-semibold rounded-lg text-sm transition">Close</button>
+                        </div>
+                    </div>
+                </div>
+            )}
+            {presetToDelete && (
+                <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-60 p-4">
+                    <div className="bg-slate-800 p-6 rounded-lg shadow-xl border border-slate-700 w-full max-w-sm text-center">
+                        <h3 className="text-lg font-bold mb-2 text-slate-100">Confirm Deletion</h3>
+                        <p className="text-sm text-slate-400 mb-6">
+                            Are you sure you want to delete the preset <strong className="text-slate-200">"{presetToDelete.name}"</strong>? This action cannot be undone.
+                        </p>
+                        <div className="flex justify-center gap-4">
+                            <button 
+                                onClick={() => setPresetToDelete(null)} 
+                                className="px-6 py-2 bg-slate-600 hover:bg-slate-500 text-white font-semibold rounded-lg text-sm transition"
+                            >
+                                Cancel
+                            </button>
+                            <button 
+                                onClick={() => {
+                                    handleDeletePreset(presetToDelete.name);
+                                    setPresetToDelete(null);
+                                }} 
+                                className="px-6 py-2 bg-red-600 hover:bg-red-700 text-white font-semibold rounded-lg text-sm transition"
+                            >
+                                Delete
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
                 <div className="bg-slate-800/50 p-6 rounded-xl shadow-2xl border border-slate-700">
                     <h2 className="text-lg font-semibold mb-3 text-slate-100">1. Upload & Select Header</h2>
@@ -721,14 +1085,23 @@ const CsvBatchMode: React.FC = () => {
                 <div className={`bg-slate-800/50 p-6 rounded-xl shadow-2xl border border-slate-700 transition ${csvHeaders.length === 0 ? 'opacity-50 pointer-events-none' : ''}`}>
                      <h2 className="text-lg font-semibold mb-3 text-slate-100">2. Configure & Process</h2>
                      <div className="space-y-4">
-                        {foundSavedConfig && (
-                            <button
-                                onClick={handleLoadConfig}
-                                className="w-full bg-teal-600 hover:bg-teal-700 text-white font-bold py-2 px-4 rounded-lg flex items-center justify-center text-sm transition"
-                            >
-                                <MagicWandIcon /> Load Saved Selection
-                            </button>
-                        )}
+                         <div>
+                             <label htmlFor="preset-select" className="block text-sm font-medium text-slate-400 mb-1">Apply a preset:</label>
+                             <div className="flex items-center gap-2">
+                                <select 
+                                    id="preset-select"
+                                    onChange={(e) => handleApplyPreset(e.target.value)}
+                                    disabled={presets.length === 0}
+                                    className="flex-grow w-full bg-slate-900 border border-slate-600 rounded-md p-2 focus:ring-2 focus:ring-blue-500 focus:outline-none transition text-slate-200 disabled:bg-slate-800 disabled:cursor-not-allowed"
+                                >
+                                    <option value="">{presets.length > 0 ? "Select a preset..." : "No presets saved"}</option>
+                                    {presets.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+                                </select>
+                                <button onClick={() => setShowManagePresetsModal(true)} className="px-3 py-2 bg-slate-600 hover:bg-slate-500 text-white font-semibold rounded-lg text-sm transition">
+                                    Manage
+                                </button>
+                             </div>
+                         </div>
                          <div>
                              <label htmlFor="column-select" className="block text-sm font-medium text-slate-400 mb-1">Select address columns:</label>
                              <div className="flex items-center gap-2">
@@ -741,13 +1114,13 @@ const CsvBatchMode: React.FC = () => {
                                     />
                                 </div>
                                 <button
-                                    onClick={handleSaveConfig}
-                                    disabled={selectedColumns.length === 0 || configSaveStatus === 'saved'}
+                                    onClick={() => setShowSavePresetModal(true)}
+                                    disabled={selectedColumns.length === 0}
                                     className="px-3 py-2 bg-slate-600 hover:bg-slate-500 disabled:bg-slate-700 disabled:cursor-not-allowed text-white font-semibold rounded-lg text-sm transition flex items-center"
-                                    title="Save current column selection for this file structure"
+                                    title="Save current column selection as a new preset"
                                 >
                                     <SaveIcon className="h-4 w-4" />
-                                    <span className="ml-2">{configSaveStatus === 'saved' ? 'Saved!' : 'Save'}</span>
+                                    <span className="ml-2">Save as Preset</span>
                                 </button>
                              </div>
                          </div>
@@ -772,30 +1145,42 @@ const CsvBatchMode: React.FC = () => {
 
             {processedData.length > 0 && (
                 <div className="bg-slate-800/50 p-6 rounded-xl shadow-2xl border border-slate-700">
-                    <div className="flex justify-between items-center mb-4 flex-wrap gap-4">
-                        <h2 className="text-xl font-semibold text-slate-100">Results</h2>
-                        <div className="flex items-center gap-4">
-                            {rowsWithWarnings.length > 0 && (
+                    <h2 className="text-xl font-semibold text-slate-100 mb-4">Results</h2>
+                    
+                    {summaryStats && (
+                        <div className="bg-slate-900/50 border border-slate-700 rounded-lg p-6 mb-6 text-center space-y-4">
+                            <div>
+                                <h3 className="text-2xl font-bold text-green-400">Processing Complete!</h3>
+                                <p className="text-slate-400 mt-1">
+                                    {summaryStats.success} successful, {summaryStats.warnings} with warnings, and {summaryStats.errors} errors out of {summaryStats.total} total rows.
+                                </p>
+                            </div>
+                            
+                            <div className="flex justify-center items-center gap-4 flex-wrap">
+                                {rowsWithWarnings.length > 0 && (
+                                    <button
+                                        onClick={handleAutoCleanseAll}
+                                        disabled={isProcessing || retryingIndex !== null || isCleansing}
+                                        className="bg-yellow-600 hover:bg-yellow-700 disabled:bg-slate-500 text-white font-bold py-2 px-4 rounded-lg flex items-center justify-center transition"
+                                    >
+                                        {isCleansing ? <LoadingSpinner /> : <MagicWandIcon />}
+                                        {isCleansing ? `Cleansing ${progress.current}/${progress.total}` : `Auto-Cleanse All Warnings (${rowsWithWarnings.length})`}
+                                    </button>
+                                )}
+
                                 <button
-                                    onClick={handleAutoCleanseAll}
+                                    onClick={handleDownload}
                                     disabled={isProcessing || retryingIndex !== null || isCleansing}
-                                    className="bg-yellow-600 hover:bg-yellow-700 disabled:bg-slate-500 text-white font-bold py-2 px-4 rounded-lg flex items-center justify-center transition"
+                                    className="bg-green-600 hover:bg-green-700 disabled:bg-slate-500 text-white font-bold py-2 px-4 rounded-lg flex items-center justify-center transition"
                                 >
-                                    {isCleansing ? <LoadingSpinner /> : <MagicWandIcon />}
-                                    {isCleansing ? `Cleansing ${progress.current}/${progress.total}` : `Auto-Cleanse All (${rowsWithWarnings.length})`}
+                                    <DownloadIcon />
+                                    Download Results CSV
                                 </button>
-                            )}
-                            <button
-                                onClick={handleDownload}
-                                disabled={isProcessing || retryingIndex !== null || isCleansing}
-                                className="bg-green-600 hover:bg-green-700 disabled:bg-slate-500 text-white font-bold py-2 px-4 rounded-lg flex items-center justify-center transition"
-                            >
-                                <DownloadIcon />
-                                Download CSV
-                            </button>
+                            </div>
                         </div>
-                    </div>
-                     {isCleansing && (
+                    )}
+                    
+                    {isCleansing && (
                          <div className="w-full bg-slate-700 rounded-full h-2.5 my-4">
                              <div className="bg-yellow-500 h-2.5 rounded-full" style={{ width: `${(progress.current / progress.total) * 100}%` }}></div>
                          </div>
@@ -818,7 +1203,7 @@ const CsvBatchMode: React.FC = () => {
                                         <td className="px-6 py-4 font-medium text-slate-200">{selectedColumns.map(col => row.original[col]).filter(Boolean).join(', ')}</td>
                                         <td className="px-6 py-4">{row.formatted?.streetAddress1}</td>
                                         <td className="px-6 py-4">{row.formatted?.city}</td>
-                                        <td className="px-6 py-4">{row.formatted?.stateOrProvince}</td>
+                                        <td className="px-6 py-4">{row.formatted?.stateOrProvince || (row.formatted?.country === 'United Kingdom' ? 'N/A' : '')}</td>
                                         <td className="px-6 py-4">{row.formatted?.postalCode}</td>
                                         <td className="px-6 py-4 align-top">
                                             {getStatusComponent(row, index)}
@@ -844,7 +1229,7 @@ const App: React.FC = () => {
         <div className="min-h-screen bg-slate-900 text-slate-200 font-sans p-4 sm:p-8 flex flex-col items-center">
             <header className="text-center mb-10">
                 <h1 className="text-4xl sm:text-5xl font-extrabold bg-clip-text text-transparent bg-gradient-to-r from-blue-400 to-purple-500 pb-2">
-                    AI Address Formatter
+                    Q's AI Address Formatter
                 </h1>
                 <p className="text-slate-400 max-w-2xl mx-auto">
                     Clean, structure, and format addresses individually or in bulk with a CSV file.
@@ -865,6 +1250,12 @@ const App: React.FC = () => {
                 
                 {mode === 'single' ? <SingleAddressMode /> : <CsvBatchMode />}
             </main>
+
+            <footer className="text-center mt-10 py-4 border-t border-slate-700/50 w-full max-w-6xl">
+                <p className="text-sm text-slate-500">
+                    © 2025 Quentin Casares. All Rights Reserved.
+                </p>
+            </footer>
         </div>
     );
 };

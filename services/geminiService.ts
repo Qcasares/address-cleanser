@@ -1,5 +1,6 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { FormattedAddress } from '../types';
+import { verifyUkAddress } from './osPlacesService';
 
 const API_KEY = process.env.API_KEY;
 
@@ -40,9 +41,13 @@ const addressSchema = {
   required: ['streetAddress1', 'streetAddress2', 'city', 'stateOrProvince', 'postalCode', 'country'],
 };
 
-export const formatAddress = async (unformattedAddress: string): Promise<{ formattedAddress: FormattedAddress, rawJson: string }> => {
+export const formatAddress = async (unformattedAddress: string): Promise<{ formattedAddress: FormattedAddress, rawJson: string, isUkVerified: boolean }> => {
   try {
-    const prompt = `You are an expert address correction and standardization system. Your task is to take the following raw, potentially messy address string and convert it into a structured JSON format suitable for postal services. Accurately identify and extract the street address (including apartment or suite numbers as a separate line if applicable), city, state/province, postal code, and country. If a piece of information is missing, use an empty string for the corresponding JSON field.
+    const prompt = `You are an expert address correction and standardization system. Your task is to take the following raw, potentially messy address string and convert it into a structured JSON format suitable for postal services. Accurately identify and extract the street address (including apartment or suite numbers as a separate line if applicable), city, state/province, postal code, and country.
+
+For UK addresses, be particularly careful with the 'city' field. A borough or district (e.g., 'Harringay', 'Westminster') is not the city. The city should be the major postal town (e.g., 'London', 'Manchester').
+
+Ensure there is no redundant or duplicate information across the different address fields. If a piece of information is missing, use an empty string for the corresponding JSON field.
 
 Address to format: "${unformattedAddress}"`;
 
@@ -57,8 +62,29 @@ Address to format: "${unformattedAddress}"`;
     });
 
     const rawJson = response.text;
-    const formattedAddress: FormattedAddress = JSON.parse(rawJson);
-    return { formattedAddress, rawJson };
+    let formattedAddress: FormattedAddress = JSON.parse(rawJson);
+    if (!formattedAddress.streetAddress2) {
+        delete formattedAddress.streetAddress2;
+    }
+    let isUkVerified = false;
+
+    // Check if the country is UK and attempt verification with OS Places API
+    if (formattedAddress.country && (
+        formattedAddress.country.toLowerCase().includes('united kingdom') ||
+        formattedAddress.country.toLowerCase().includes('great britain') ||
+        unformattedAddress.toLowerCase().includes(' uk') || // space to avoid "ukraine"
+        unformattedAddress.toLowerCase().startsWith('uk') ||
+        unformattedAddress.toLowerCase().includes('london')
+    )) {
+        const verifiedAddress = await verifyUkAddress(unformattedAddress);
+        if (verifiedAddress) {
+            formattedAddress = verifiedAddress;
+            isUkVerified = true;
+        }
+    }
+
+
+    return { formattedAddress, rawJson, isUkVerified };
   } catch (error) {
     console.error("Error formatting address:", error);
     if (error instanceof Error) {
@@ -81,7 +107,7 @@ ${JSON.stringify(addressToCleanse, null, 2)}
 Identified Issues:
 - ${warnings.join('\n- ')}
 
-Please analyze the address and the issues, then provide a corrected version. If an issue cannot be resolved, make the most logical guess or leave the field as is. Return only the corrected JSON object.`;
+Please analyze the address and the issues, then provide a corrected version. For UK addresses, ensure the 'city' field contains the major postal town (e.g., 'London') and not a smaller district or borough. If an issue cannot be resolved, make the most logical guess or leave the field as is. Return only the corrected JSON object.`;
 
     const response = await ai.models.generateContent({
       model: "gemini-2.5-flash",
@@ -95,6 +121,9 @@ Please analyze the address and the issues, then provide a corrected version. If 
 
     const rawJson = response.text;
     const formattedAddress: FormattedAddress = JSON.parse(rawJson);
+    if (!formattedAddress.streetAddress2) {
+        delete formattedAddress.streetAddress2;
+    }
     return { formattedAddress, rawJson };
 
   } catch (error) {
